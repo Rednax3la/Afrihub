@@ -27,6 +27,10 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(process_email_jobs, 'interval', seconds=10,
                       args=[get_db()], id='email-jobs', replace_existing=True,
                       coalesce=True, max_instances=1)
+    if os.getenv('ENABLE_PAYMENT_RECONCILIATION', 'true').lower() == 'true':
+        scheduler.add_job(payments.reconcile_pending_payments, 'interval', seconds=60,
+                          args=[get_db()], id='payment-reconciliation', replace_existing=True,
+                          coalesce=True, max_instances=1)
     if os.getenv('ENABLE_STREAK_REMINDERS', 'true').lower() == 'true':
         scheduler.add_job(send_streak_reminders, 'cron', hour=19, minute=0,
                           args=[get_db()], id='streak-reminders', replace_existing=True,

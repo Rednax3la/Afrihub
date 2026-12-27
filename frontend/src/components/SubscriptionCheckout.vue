@@ -65,6 +65,13 @@ async function checkPayment() {
       pendingCheckout.value = ''
       throw new Error('Payment was cancelled or failed. Please try again.')
     }
+    if (data.status === 'reconciliation_required') {
+      const reference = pendingCheckout.value
+      pendingCheckout.value = ''
+      busy.value = false
+      message.value = `We could not confirm this payment automatically. Contact support with reference ${reference}.`
+      return
+    }
     if (++polls < 24) pollTimer = setTimeout(checkPayment, 5000)
     else { busy.value = false; message.value = 'Payment is still pending. You can check its status again.' }
   } catch (err) {
