@@ -123,6 +123,10 @@ M-Pesa sandbox processing requires **both** `APP_ENV=development` and `MPESA_ENV
 
 Google Pay returns a payment token; it does not charge a card or offer a standalone payment-verification endpoint. Production uses the supported Stripe gateway and confirms a PaymentIntent before activation. See [Google Pay's payment flow](https://developers.google.com/pay/api/web/overview) and [Stripe PaymentIntents](https://docs.stripe.com/api/payment_intents/create).
 
+## Atomic lesson progress and XP
+
+Lesson completion writes progress, XP (including per-language XP), streak state, and badge awards in one MongoDB transaction. Concurrent submissions therefore cannot award the same lesson XP twice, and an aborted transaction cannot leave completion progress without its XP update. Push notifications run only after the transaction commits. MongoDB must be a replica set or sharded cluster; standalone deployments receive an explicit 503 rather than silently saving only part of a completion. The local Docker Compose setup starts a single-node `rs0` replica set and waits for it to become primary before starting the API.
+
 For a local simulated checkout, set backend `APP_ENV=development` and `GOOGLE_PAY_ENVIRONMENT=TEST`, and frontend `VITE_GOOGLE_PAY_ENVIRONMENT=TEST`. This deliberately activates without charging; never use those backend settings on a public production service. The backend defaults to production and refuses TEST activation outside development.
 
 For production, set both Google Pay environments to `PRODUCTION`, configure an approved `VITE_GOOGLE_PAY_MERCHANT_ID`, `VITE_STRIPE_PUBLISHABLE_KEY`, and matching backend `STRIPE_SECRET_KEY` from a Stripe merchant account eligible to accept KES payments. Obtain Google Pay production approval for the website. No merchant account or external payment settings were created by this code change. A successful live processor response must confirm the exact amount and currency. Cards requiring additional authentication currently fail without activating access; the UI offers M-Pesa as an alternative. Raw payment tokens are not stored; a digest is used for retry deduplication.

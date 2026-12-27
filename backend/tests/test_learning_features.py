@@ -1,4 +1,5 @@
 """Isolated feature tests: no live database, payment, Google, or push requests."""
+import asyncio
 import datetime
 from unittest.mock import AsyncMock, patch
 
@@ -7,10 +8,12 @@ from bson import ObjectId
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 from mongomock_motor import AsyncMongoMockClient
+from pymongo.errors import OperationFailure
 
 import database
 from auth import get_current_user
 from main import app
+from routes import lessons
 from routes import payments
 from services.reviews import sm2, today_eat
 from services.subscriptions import has_active_subscription
@@ -20,6 +23,14 @@ from services.subscriptions import has_active_subscription
 async def feature_context(monkeypatch):
     db = AsyncMongoMockClient().test_features
     monkeypatch.setattr(database, 'db', db)
+    await db.progress.create_index([('user_id', 1), ('lesson_id', 1)], unique=True)
+    transaction_lock = asyncio.Lock()
+
+    async def run_mock_transaction(_db, operation):
+        async with transaction_lock:
+            return await operation(None)
+
+    monkeypatch.setattr(lessons, '_run_transaction', run_mock_transaction)
     user = {'_id': ObjectId(), 'name': 'Learner', 'email': 'learner@example.com', 'role': 'student',
             'created_at': datetime.datetime.utcnow(), 'active_languages': ['sw'], 'streak': 0}
     await db.users.insert_one(user)
@@ -350,6 +361,63 @@ async def test_answers_are_graded_server_side_and_xp_is_awarded_once(feature_con
     # Per-question accuracy is still stored for spaced repetition.
     progress = await db.progress.find_one({'user_id': str(user['_id']), 'lesson_id': 'lesson-1'})
     assert progress['questions_attempted'][0]['correct'] is False
+
+
+async def test_concurrent_completions_award_lesson_xp_once(feature_context):
+    client, db, user = feature_context
+    responses = await asyncio.gather(*[
+        client.post('/api/lessons/lesson-1/complete', json={'score': 100})
+        for _ in range(8)
+    ])
+
+    assert all(response.status_code == 200 for response in responses)
+    completions = [response.json() for response in responses]
+    assert sum(result['xp_earned'] for result in completions) == 10
+    assert sum(not result['xp_already_awarded'] for result in completions) == 1
+    stored_user = await db.users.find_one({'_id': user['_id']})
+    assert stored_user['xp'] == 10
+    progress = await db.progress.find_one({
+        'user_id': str(user['_id']),
+        'lesson_id': 'lesson-1',
+    })
+    assert progress['completed'] is True
+    assert progress['attempts'] == 8
+
+
+async def test_xp_badges_use_the_committed_xp_total(feature_context):
+    client, db, user = feature_context
+    await db.badges.insert_one({
+        'id': 'xp-15',
+        'criteria_type': 'xp',
+        'criteria_value': 15,
+        'name': 'XP milestone',
+    })
+
+    response = await client.post('/api/lessons/lesson-1/complete', json={'score': 100})
+
+    assert response.status_code == 200
+    assert response.json()['new_badges'] == []
+    stored_user = await db.users.find_one({'_id': user['_id']})
+    assert stored_user['xp'] == 10
+    assert 'xp-15' not in stored_user.get('earned_badges', [])
+
+
+async def test_unavailable_transactions_do_not_partially_complete_lesson(feature_context, monkeypatch):
+    client, db, user = feature_context
+
+    async def unavailable_transaction(_db, _operation):
+        raise OperationFailure('transactions are unavailable')
+
+    monkeypatch.setattr(lessons, '_run_transaction', unavailable_transaction)
+    response = await client.post('/api/lessons/lesson-1/complete', json={'score': 100})
+
+    assert response.status_code == 503
+    progress = await db.progress.find_one({
+        'user_id': str(user['_id']),
+        'lesson_id': 'lesson-1',
+    })
+    assert progress['completed'] is False
+    assert (await db.users.find_one({'_id': user['_id']})).get('xp', 0) == 0
 
 
 async def test_completion_reports_the_next_lesson(feature_context, monkeypatch):

@@ -13,6 +13,7 @@ from services.subscriptions import (
 )
 from typing import List, Optional
 from bson import ObjectId
+from pymongo.errors import DuplicateKeyError, PyMongoError
 import datetime
 
 router = APIRouter(prefix="/api", tags=["lessons"])
@@ -266,6 +267,27 @@ async def _next_lesson(db, lesson: dict) -> dict:
     }
 
 
+async def _run_transaction(db, operation):
+    async with await db.client.start_session() as session:
+        return await session.with_transaction(operation)
+
+
+def _session_options(session):
+    return {"session": session} if session is not None else {}
+
+
+async def _ensure_progress_record(db, user_id: str, lesson_id: str):
+    try:
+        await db.progress.update_one(
+            {"user_id": user_id, "lesson_id": lesson_id},
+            {"$setOnInsert": {"completed": False, "score": 0}},
+            upsert=True,
+        )
+    except DuplicateKeyError:
+        # Another completion request inserted the unique progress record first.
+        pass
+
+
 @router.post("/lessons/{lesson_id}/complete")
 async def complete_lesson(
     lesson_id: str,
@@ -274,11 +296,10 @@ async def complete_lesson(
 ):
     db = get_db()
     user_id = str(current_user["_id"])
+    user_oid = ObjectId(user_id)
     now = datetime.datetime.utcnow()
     lesson = await db.lessons.find_one({'id': lesson_id})
     await require_lesson_access(db, lesson, current_user)
-    previous = await db.progress.find_one({'user_id': user_id, 'lesson_id': lesson_id}) or {}
-    schedule = previous.get('review_schedule') or {}
 
     # Grade here, never on the client: correct_answer_id is stripped from the
     # lesson payload, so this is the only place the truth lives.
@@ -302,107 +323,153 @@ async def complete_lesson(
         for r in results
     ] or [q.model_dump() for q in body.questions_attempted]
 
-    ease_factor, interval = sm2(schedule.get('ease_factor', 2.5), schedule.get('interval_days', 0), score)
-
-    # Store the next review as an ISO calendar date in East Africa Time.
-    progress_update = {
-        "$set": {
-            "completed": True,
-            "score": score,
-            "last_attempted": now,
-            "questions_attempted": attempted,
-            "review_schedule": {
-                "next_review_date": (today_eat() + datetime.timedelta(days=interval)).isoformat(),
-                "interval_days": interval,
-                "ease_factor": ease_factor,
-            },
-        },
-        "$inc": {"attempts": 1},
-    }
-
-    await db.progress.update_one(
-        {"user_id": user_id, "lesson_id": lesson_id},
-        progress_update,
-        upsert=True,
-    )
-
-    # Award the lesson XP bonus exactly once per lesson, ever. Re-submitting a
-    # corrected set of answers -- or redoing the lesson -- cannot pay again.
-    already_completed = bool(previous.get("completed"))
-    bonus_xp = 0 if already_completed else lesson.get("xp_reward", 10)
-
-    # Resolve language_id via unit for per-language XP tracking
     language_id = None
     if lesson and lesson.get("unit_id"):
         unit = await db.units.find_one({"id": lesson["unit_id"]}, {"language_id": 1})
         if unit:
             language_id = unit.get("language_id")
 
-    if bonus_xp:
-        inc_payload = {"xp": bonus_xp}
-        if language_id:
-            inc_payload[f"language_xp.{language_id}"] = bonus_xp
-        await db.users.update_one({"_id": ObjectId(user_id)}, {"$inc": inc_payload})
+    await _ensure_progress_record(db, user_id, lesson_id)
 
-    # ── Streak tracking (Gap 5) ─────────────────────────────────────────────
-    # Day boundaries are the Africa/Nairobi calendar day, so 11:59 PM and
-    # 12:01 AM local time count as consecutive days, not the same UTC day.
-    # Completing a lesson is the only action that ever writes the streak.
-    user = await db.users.find_one({"_id": ObjectId(user_id)})
-    current_streak = effective_streak(user)
-    new_streak = next_streak(user)
+    async def save_completion(session):
+        session_options = _session_options(session)
+        previous = await db.progress.find_one(
+            {"user_id": user_id, "lesson_id": lesson_id},
+            **session_options,
+        ) or {}
+        schedule = previous.get("review_schedule") or {}
+        ease_factor, interval = sm2(
+            schedule.get("ease_factor", 2.5),
+            schedule.get("interval_days", 0),
+            score,
+        )
 
-    await db.users.update_one(
-        {"_id": ObjectId(user_id)},
-        {"$set": {"streak": new_streak, "last_activity_date": now}},
-    )
+        await db.progress.update_one(
+            {"user_id": user_id, "lesson_id": lesson_id},
+            {
+                "$set": {
+                    "completed": True,
+                    "score": score,
+                    "last_attempted": now,
+                    "questions_attempted": attempted,
+                    "review_schedule": {
+                        "next_review_date": (
+                            today_eat() + datetime.timedelta(days=interval)
+                        ).isoformat(),
+                        "interval_days": interval,
+                        "ease_factor": ease_factor,
+                    },
+                },
+                "$inc": {"attempts": 1},
+            },
+            **session_options,
+        )
 
-    # ── Badge award (Phase 3) ───────────────────────────────────────────────
-    if new_streak > 0 and new_streak % 7 == 0 and new_streak != current_streak and user.get('push_subscription'):
-        from services.notifications import send_push
-        await send_push(db, user, f'\U0001f525 {new_streak} day streak! Keep it going.')
-
-    # Re-fetch user to get up-to-date XP and existing badges after all updates
-    user = await db.users.find_one({"_id": ObjectId(user_id)})
-    completed_count = await db.progress.count_documents({"user_id": user_id, "completed": True})
-    current_xp = user.get("xp", 0)
-    existing_badges = set(user.get("earned_badges", []))
-
-    all_badges = await db.badges.find().to_list(50)
-    new_badges = []
-    for badge in all_badges:
-        badge_id = badge.get("id") or str(badge["_id"])
-        if badge_id in existing_badges:
-            continue
-        criteria_type = badge.get("criteria_type", "")
-        criteria_value = badge.get("criteria_value", 0)
-
-        qualifies = False
-        if criteria_type == "lessons_completed" and completed_count >= criteria_value:
-            qualifies = True
-        elif criteria_type == "streak" and new_streak >= criteria_value:
-            qualifies = True
-        elif criteria_type == "xp" and current_xp >= criteria_value:
-            qualifies = True
-        elif criteria_type == "perfect_lesson" and score == 100:
-            qualifies = True
-
-        if qualifies:
+        # Progress and XP share this transaction so concurrent completions can
+        # never award the same lesson bonus twice.
+        already_completed = bool(previous.get("completed"))
+        bonus_xp = 0 if already_completed else lesson.get("xp_reward", 10)
+        if bonus_xp:
+            inc_payload = {"xp": bonus_xp}
+            if language_id:
+                inc_payload[f"language_xp.{language_id}"] = bonus_xp
             await db.users.update_one(
-                {"_id": ObjectId(user_id)},
-                {"$addToSet": {"earned_badges": badge_id}},
+                {"_id": user_oid},
+                {"$inc": inc_payload},
+                **session_options,
             )
-            new_badges.append({"id": badge_id, "name": badge.get("name", "Badge"), "icon": badge.get("icon", "🏆")})
+
+        user = await db.users.find_one({"_id": user_oid}, **session_options)
+        if not user:
+            raise HTTPException(status_code=401, detail="User not found")
+
+        # Streak changes and badge awards are committed with progress and XP.
+        current_streak = effective_streak(user)
+        new_streak = next_streak(user)
+        await db.users.update_one(
+            {"_id": user_oid},
+            {"$set": {"streak": new_streak, "last_activity_date": now}},
+            **session_options,
+        )
+
+        completed_count = await db.progress.count_documents(
+            {"user_id": user_id, "completed": True},
+            **session_options,
+        )
+        current_xp = user.get("xp", 0)
+        existing_badges = set(user.get("earned_badges", []))
+        badges_cursor = db.badges.find({}, **session_options)
+        all_badges = await badges_cursor.to_list(50)
+        new_badges = []
+        for badge in all_badges:
+            badge_id = badge.get("id") or str(badge["_id"])
+            if badge_id in existing_badges:
+                continue
+            criteria_type = badge.get("criteria_type", "")
+            criteria_value = badge.get("criteria_value", 0)
+
+            qualifies = (
+                (criteria_type == "lessons_completed" and completed_count >= criteria_value)
+                or (criteria_type == "streak" and new_streak >= criteria_value)
+                or (criteria_type == "xp" and current_xp >= criteria_value)
+                or (criteria_type == "perfect_lesson" and score == 100)
+            )
+            if qualifies:
+                await db.users.update_one(
+                    {"_id": user_oid},
+                    {"$addToSet": {"earned_badges": badge_id}},
+                    **session_options,
+                )
+                new_badges.append({
+                    "id": badge_id,
+                    "name": badge.get("name", "Badge"),
+                    "icon": badge.get("icon", "🏆"),
+                })
+
+        user["streak"] = new_streak
+        user["last_activity_date"] = now
+        if bonus_xp:
+            user["xp"] = current_xp
+        return {
+            "already_completed": already_completed,
+            "bonus_xp": bonus_xp,
+            "current_streak": current_streak,
+            "new_streak": new_streak,
+            "new_badges": new_badges,
+            "user": user,
+        }
+
+    try:
+        completion = await _run_transaction(db, save_completion)
+    except PyMongoError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Lesson completion requires an available MongoDB replica-set transaction.",
+        ) from exc
+
+    # Push notifications are external side effects and must happen after commit.
+    if (
+        completion["new_streak"] > 0
+        and completion["new_streak"] % 7 == 0
+        and completion["new_streak"] != completion["current_streak"]
+        and completion["user"].get("push_subscription")
+    ):
+        from services.notifications import send_push
+        await send_push(
+            db,
+            completion["user"],
+            f'\U0001f525 {completion["new_streak"]} day streak! Keep it going.',
+        )
 
     return {
         "message": "Lesson completed!",
-        "xp_earned": bonus_xp,
-        "xp_already_awarded": already_completed,
+        "xp_earned": completion["bonus_xp"],
+        "xp_already_awarded": completion["already_completed"],
         "score": score,
         # Correct answers are revealed only now, after the single submit.
         "results": results,
-        "streak": new_streak,
-        "new_badges": new_badges,
+        "streak": completion["new_streak"],
+        "new_badges": completion["new_badges"],
         **(await _next_lesson(db, lesson)),
     }
 

@@ -82,26 +82,19 @@ afrihub/
 ### 1. Prerequisites
 - Python 3.11+
 - Node.js 18+
-- MongoDB running locally on port 27017
+- Docker Compose, or a MongoDB replica set that supports transactions
 
 ### 2. Backend Setup
 
 ```bash
-cd backend
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Copy env file and configure
-cp .env.example .env
-# Edit .env — at minimum set a strong SECRET_KEY
+# Start MongoDB as a local single-node replica set and start the API
+docker compose up --build -d
 
 # Seed the database with languages, units, and lessons
-python seed.py
-
-# Start the API server
-uvicorn main:app --reload --port 8000
+docker compose exec backend python seed.py
 ```
+
+Lesson completion uses MongoDB transactions to commit progress and XP together. If running the API outside Docker, configure `MONGODB_URI` to a transaction-capable replica set; the Compose replica set advertises its member as `mongo:27017` for services on the Compose network.
 
 API docs available at: http://localhost:8000/docs
 
