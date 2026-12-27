@@ -1,8 +1,6 @@
 """Shared MongoDB limits and single-use password recovery, without transactions."""
 import hashlib
 import hmac
-import logging
-import secrets
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
@@ -11,9 +9,7 @@ from pymongo.errors import DuplicateKeyError
 from starlette.concurrency import run_in_threadpool
 
 from auth import SECRET_KEY, hash_password
-from services.reset_email import send_reset_email
 
-logger = logging.getLogger(__name__)
 REQUEST_MESSAGE = ('If this address supports password recovery, we will attempt to send a reset email. '
                    'Delivery is not guaranteed. Check your inbox and spam folder; if no email arrives, '
                    'try again later or use your usual sign-in method.')
@@ -51,34 +47,6 @@ async def rate_limit(db, scope, identity, limit, seconds=900):
     if record is None or record['count'] > limit:
         raise HTTPException(429, 'Too many password recovery attempts. Try again in 15 minutes.',
                             headers={'Retry-After': str(seconds)})
-
-
-async def deliver_reset(db, email, config):
-    """All account-dependent work happens after the identical HTTP response is sent.
-
-    This is a best-effort in-process task, not a durable delivery queue. Never log
-    exceptions here: provider messages may contain recipient data or credentials.
-    """
-    digest = None
-    try:
-        user = await db.users.find_one({'email': email})
-        if not user or not user.get('password_hash'):
-            return
-        token = secrets.token_urlsafe(32)
-        digest = token_hash(token)
-        await db.password_reset_tokens.insert_one({
-            '_id': digest, 'user_id': user['_id'],
-            'session_version': user.get('session_version', 0),
-            'expires_at': utcnow() + timedelta(minutes=30),
-        })
-        await run_in_threadpool(send_reset_email, config, user['email'], token)
-    except Exception:
-        logger.warning('Password recovery delivery failed; no delivery guarantee was made')
-        if digest:
-            try:
-                await db.password_reset_tokens.delete_one({'_id': digest})
-            except Exception:
-                logger.warning('Password recovery cleanup failed; token expiry still applies')
 
 
 async def reset_password(db, token, password):

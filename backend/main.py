@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from database import connect_db, close_db, get_db, get_connection_status, _mask_uri
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from tasks.reminders import send_streak_reminders
+from services.email_jobs import process_email_jobs
 from routes import auth, users, lessons, progress, dictionary, payments, password_reset, foundations
 from routes import admin, tutors, upload, tts
 
@@ -23,11 +24,14 @@ logging.basicConfig(
 async def lifespan(app: FastAPI):
     await connect_db()
     scheduler = AsyncIOScheduler(timezone='Africa/Nairobi')
+    scheduler.add_job(process_email_jobs, 'interval', seconds=10,
+                      args=[get_db()], id='email-jobs', replace_existing=True,
+                      coalesce=True, max_instances=1)
     if os.getenv('ENABLE_STREAK_REMINDERS', 'true').lower() == 'true':
         scheduler.add_job(send_streak_reminders, 'cron', hour=19, minute=0,
                           args=[get_db()], id='streak-reminders', replace_existing=True,
                           coalesce=True, max_instances=1, misfire_grace_time=3600)
-        scheduler.start()
+    scheduler.start()
     try:
         yield
     finally:
