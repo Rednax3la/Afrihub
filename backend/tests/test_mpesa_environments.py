@@ -202,3 +202,42 @@ async def test_missing_configuration_only_disables_mpesa(mpesa_context, monkeypa
     provider.assert_not_awaited()
     assert (await client.get('/api/users/me')).status_code == 200
     assert not has_active_subscription(await db.users.find_one({'_id': user['_id']}))
+
+
+async def test_scheduler_reconciles_due_mpesa_checkout(mpesa_context):
+    client, db, user, provider = mpesa_context
+    record = await checkout(db, user)
+    now = datetime.now(timezone.utc)
+    await db.payments.update_one({'_id': record['_id']}, {'$set': {
+        'created_at': now,
+        'next_reconcile_at': now - timedelta(seconds=1),
+    }})
+    provider.side_effect = None
+    provider.return_value = {'ResultCode': '0'}
+
+    result = await payments.reconcile_pending_payments(db)
+
+    assert result == {'checked': 1}
+    provider.assert_awaited_once()
+    stored = await db.payments.find_one({'_id': record['_id']})
+    assert stored['status'] == 'completed'
+    assert has_active_subscription(await db.users.find_one({'_id': user['_id']}))
+
+
+async def test_scheduler_flags_old_pending_payment_for_manual_review(mpesa_context):
+    client, db, user, provider = mpesa_context
+    record = await checkout(db, user)
+    now = datetime.now(timezone.utc)
+    await db.payments.update_one({'_id': record['_id']}, {'$set': {
+        'created_at': now - timedelta(hours=25),
+        'next_reconcile_at': now - timedelta(hours=24),
+    }})
+
+    result = await payments.reconcile_pending_payments(db)
+
+    assert result == {'checked': 0}
+    provider.assert_not_awaited()
+    stored = await db.payments.find_one({'_id': record['_id']})
+    assert stored['status'] == 'reconciliation_required'
+    assert stored['reconciliation_reason'] == 'automatic_window_expired'
+    assert not has_active_subscription(await db.users.find_one({'_id': user['_id']}))

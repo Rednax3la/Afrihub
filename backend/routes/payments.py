@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -11,6 +12,7 @@ import httpx
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
+from pymongo import ReturnDocument
 from auth import get_current_user
 from database import get_db
 from services.subscriptions import update_subscription
@@ -18,6 +20,11 @@ from services.subscriptions import update_subscription
 router = APIRouter(prefix='/api/payments', tags=['payments'])
 PRICES = {'monthly': 1299, 'yearly': 12999}
 DAYS = {'monthly': 30, 'yearly': 365}
+RECONCILE_DELAYS_SECONDS = (60, 300, 900, 1800)
+RECONCILE_MAX_AGE = timedelta(hours=24)
+RECONCILE_LOCK_TIME = timedelta(seconds=120)
+
+logger = logging.getLogger(__name__)
 
 
 @router.get('/availability')
@@ -47,12 +54,74 @@ class MpesaPayment(BaseModel):
     tier: Literal['monthly', 'yearly']
 
 
-async def activate_payment(db, payment):
+async def activate_payment(db, payment, claim_id=None):
     if payment.get('status') == 'completed':
         return
     # Fixed expiry makes retries safe even if the process stops between these writes.
     await update_subscription(db, ObjectId(payment['user_id']), payment['tier'], payment['expires_at'])
-    await db.payments.update_one({'_id': payment['_id']}, {'$set': {'status': 'completed', 'confirmed_at': datetime.now(timezone.utc)}})
+    query = {'_id': payment['_id']}
+    if claim_id:
+        query['reconcile_claim_id'] = claim_id
+    await db.payments.update_one(query, {
+        '$set': {'status': 'completed', 'confirmed_at': datetime.now(timezone.utc)},
+        '$unset': {
+            'reconcile_lock_until': '',
+            'reconcile_claim_id': '',
+            'next_reconcile_at': '',
+        },
+    })
+
+
+async def _claim_payment_reconciliation(db, payment):
+    now = datetime.now(timezone.utc)
+    claim_id = secrets.token_hex(16)
+    claimed = await db.payments.find_one_and_update(
+        {
+            '_id': payment['_id'],
+            'status': {'$in': ['pending', 'reconciliation_required']},
+            '$or': [
+                {'reconcile_lock_until': {'$exists': False}},
+                {'reconcile_lock_until': {'$lte': now}},
+            ],
+        },
+        {
+            '$set': {
+                'reconcile_claim_id': claim_id,
+                'reconcile_lock_until': now + RECONCILE_LOCK_TIME,
+            },
+            '$inc': {'reconciliation_attempts': 1},
+        },
+        return_document=ReturnDocument.AFTER,
+    )
+    return claimed, claim_id, now
+
+
+async def _defer_reconciliation(db, payment, claim_id, now):
+    attempts = max(1, payment.get('reconciliation_attempts', 1))
+    delay = RECONCILE_DELAYS_SECONDS[min(attempts - 1, len(RECONCILE_DELAYS_SECONDS) - 1)]
+    await db.payments.update_one(
+        {'_id': payment['_id'], 'reconcile_claim_id': claim_id},
+        {
+            '$set': {'next_reconcile_at': now + timedelta(seconds=delay)},
+            '$unset': {'reconcile_lock_until': '', 'reconcile_claim_id': ''},
+        })
+
+
+async def _mark_reconciliation_required(db, payment, claim_id, now, reason):
+    await db.payments.update_one(
+        {'_id': payment['_id'], 'reconcile_claim_id': claim_id},
+        {
+            '$set': {
+                'status': 'reconciliation_required',
+                'reconciliation_required_at': now,
+                'reconciliation_reason': reason,
+            },
+            '$unset': {
+                'reconcile_lock_until': '',
+                'reconcile_claim_id': '',
+                'next_reconcile_at': '',
+            },
+        })
 
 
 async def charge_google_token(token, amount, payment_id):
@@ -177,6 +246,7 @@ async def stk_push(body: MpesaPayment, current_user=Depends(get_current_user)):
         'environment': config['environment'],
         'phone': phone, 'amount': PRICES[body.tier], 'currency': 'KES', 'created_at': now,
         'checkout_id': checkout_id, 'expires_at': now + timedelta(days=DAYS[body.tier]),
+        'next_reconcile_at': now + timedelta(seconds=60),
     }}, upsert=True)
     return {'checkout_request_id': checkout_id, 'message': 'Check your phone and enter your M-Pesa PIN.'}
 
@@ -184,16 +254,204 @@ async def stk_push(body: MpesaPayment, current_user=Depends(get_current_user)):
 async def confirm_mpesa(db, payment):
     config = mpesa_config()
     validate_mpesa_environment(payment, config['environment'])
-    if payment['status'] == 'completed':
-        return
-    result = await mpesa_request('/mpesa/stkpushquery/v1/query', {
-        **mpesa_credentials(config), 'CheckoutRequestID': payment['checkout_id'],
-    }, config)
+    if payment['status'] in ('completed', 'failed'):
+        return payment['status']
+    claimed, claim_id, now = await _claim_payment_reconciliation(db, payment)
+    if not claimed:
+        latest = await db.payments.find_one({'_id': payment['_id']})
+        return latest.get('status', payment['status']) if latest else payment['status']
+    try:
+        result = await mpesa_request('/mpesa/stkpushquery/v1/query', {
+            **mpesa_credentials(config), 'CheckoutRequestID': claimed['checkout_id'],
+        }, config)
+    except Exception:
+        await _defer_reconciliation(db, claimed, claim_id, now)
+        raise
     code = str(result.get('ResultCode', ''))
     if code == '0':
-        await activate_payment(db, payment)
+        await activate_payment(db, claimed, claim_id)
+        return 'completed'
     elif code in ('1032', '1037', '1', '2001'):
-        await db.payments.update_one({'_id': payment['_id'], 'status': {'$ne': 'completed'}}, {'$set': {'status': 'failed'}})
+        await db.payments.update_one(
+            {'_id': claimed['_id'], 'reconcile_claim_id': claim_id},
+            {
+                '$set': {'status': 'failed', 'failed_at': now},
+                '$unset': {
+                    'reconcile_lock_until': '',
+                    'reconcile_claim_id': '',
+                    'next_reconcile_at': '',
+                },
+            })
+        return 'failed'
+
+    await _defer_reconciliation(db, claimed, claim_id, now)
+    return 'pending'
+
+
+async def _stripe_intent_for_payment(payment):
+    key = os.getenv('STRIPE_SECRET_KEY', '')
+    if not key.startswith('sk_live_'):
+        raise HTTPException(503, 'Stripe payment reconciliation is unavailable')
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            if payment.get('processor_id'):
+                response = await client.get(
+                    f'https://api.stripe.com/v1/payment_intents/{payment["processor_id"]}',
+                    auth=(key, ''))
+                response.raise_for_status()
+                return response.json(), False
+
+            response = await client.get(
+                'https://api.stripe.com/v1/payment_intents/search',
+                auth=(key, ''),
+                params={
+                    'query': f"metadata['vernaculearn_payment_id']:'{payment['_id']}'",
+                    'limit': 2,
+                })
+            response.raise_for_status()
+            results = response.json().get('data', [])
+            if len(results) > 1:
+                return None, True
+            return (results[0] if results else None), False
+    except (httpx.HTTPError, ValueError, KeyError):
+        raise HTTPException(502, 'Stripe is unavailable for payment reconciliation') from None
+
+
+async def reconcile_google_payment(db, payment):
+    if payment.get('provider') != 'google-pay' or payment.get('environment') != 'PRODUCTION':
+        raise HTTPException(409, 'Payment is not eligible for production reconciliation')
+    if payment.get('status') in ('completed', 'failed'):
+        return payment['status']
+
+    claimed, claim_id, now = await _claim_payment_reconciliation(db, payment)
+    if not claimed:
+        latest = await db.payments.find_one({'_id': payment['_id']})
+        return latest.get('status', payment['status']) if latest else payment['status']
+
+    try:
+        intent, ambiguous = await _stripe_intent_for_payment(claimed)
+    except Exception:
+        await _defer_reconciliation(db, claimed, claim_id, now)
+        raise
+
+    if ambiguous:
+        await _mark_reconciliation_required(
+            db, claimed, claim_id, now, 'multiple_provider_intents')
+        return 'reconciliation_required'
+    if not intent:
+        await _defer_reconciliation(db, claimed, claim_id, now)
+        return claimed['status']
+
+    metadata = intent.get('metadata') or {}
+    valid_intent = (
+        intent.get('id')
+        and metadata.get('vernaculearn_payment_id') == str(claimed['_id'])
+        and intent.get('amount') == claimed['amount'] * 100
+        and str(intent.get('currency', '')).lower() == 'kes'
+        and intent.get('livemode') is True
+    )
+    if not valid_intent:
+        await _mark_reconciliation_required(
+            db, claimed, claim_id, now, 'provider_details_mismatch')
+        return 'reconciliation_required'
+
+    await db.payments.update_one(
+        {'_id': claimed['_id'], 'reconcile_claim_id': claim_id},
+        {'$set': {'processor_id': intent['id']}})
+    claimed['processor_id'] = intent['id']
+
+    if intent.get('status') == 'succeeded':
+        if intent.get('amount_received') != claimed['amount'] * 100:
+            await _mark_reconciliation_required(
+                db, claimed, claim_id, now, 'provider_details_mismatch')
+            return 'reconciliation_required'
+        await activate_payment(db, claimed, claim_id)
+        return 'completed'
+
+    if intent.get('status') in ('canceled', 'requires_payment_method'):
+        await db.payments.update_one(
+            {'_id': claimed['_id'], 'reconcile_claim_id': claim_id},
+            {
+                '$set': {'status': 'failed', 'failed_at': now},
+                '$unset': {
+                    'reconcile_lock_until': '',
+                    'reconcile_claim_id': '',
+                    'next_reconcile_at': '',
+                },
+            })
+        return 'failed'
+
+    await _defer_reconciliation(db, claimed, claim_id, now)
+    return claimed['status']
+
+
+async def reconcile_pending_payments(db, batch_size=20):
+    """Recover lost provider callbacks and flag unresolved payments after 24 hours."""
+    now = datetime.now(timezone.utc)
+    unlocked = {
+        '$or': [
+            {'reconcile_lock_until': {'$exists': False}},
+            {'reconcile_lock_until': {'$lte': now}},
+        ],
+    }
+    await db.payments.update_many(
+        {
+            'status': 'pending',
+            'created_at': {'$lte': now - RECONCILE_MAX_AGE},
+            '$and': [
+                {'$or': [
+                    {'provider': 'mpesa'},
+                    {'provider': 'google-pay', 'environment': 'PRODUCTION'},
+                ]},
+                unlocked,
+            ],
+        },
+        {
+            '$set': {
+                'status': 'reconciliation_required',
+                'reconciliation_required_at': now,
+                'reconciliation_reason': 'automatic_window_expired',
+            },
+            '$unset': {
+                'reconcile_lock_until': '',
+                'reconcile_claim_id': '',
+                'next_reconcile_at': '',
+            },
+        })
+
+    candidates = await db.payments.find({
+        'status': 'pending',
+        '$or': [
+            {'provider': 'mpesa'},
+            {'provider': 'google-pay', 'environment': 'PRODUCTION'},
+        ],
+        '$and': [
+            {'$or': [
+                {'next_reconcile_at': {'$exists': False}},
+                {'next_reconcile_at': {'$lte': now}},
+            ]},
+            unlocked,
+        ],
+    }).sort('created_at', 1).to_list(batch_size)
+
+    for payment in candidates:
+        try:
+            if payment.get('provider') == 'mpesa':
+                await confirm_mpesa(db, payment)
+            elif payment.get('environment') == 'PRODUCTION':
+                await reconcile_google_payment(db, payment)
+        except Exception as exc:
+            await db.payments.update_one(
+                {
+                    '_id': payment['_id'],
+                    'status': 'pending',
+                    'reconcile_lock_until': {'$exists': False},
+                },
+                {'$set': {'next_reconcile_at': now + timedelta(minutes=30)}})
+            logger.warning(
+                'Payment reconciliation deferred (%s)', type(exc).__name__)
+
+    return {'checked': len(candidates)}
 
 
 @router.post('/mpesa/callback')

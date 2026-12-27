@@ -50,6 +50,59 @@ async def get_stats(admin=Depends(_admin)):
     }
 
 
+@router.get("/payments/reconciliation-required")
+async def list_payments_requiring_reconciliation(admin=Depends(_admin)):
+    db = get_db()
+    payments = await db.payments.find(
+        {"status": "reconciliation_required"},
+        {
+            "user_id": 1, "provider": 1, "tier": 1, "amount": 1, "currency": 1,
+            "environment": 1, "checkout_id": 1, "processor_id": 1, "created_at": 1,
+            "reconciliation_attempts": 1, "reconciliation_required_at": 1,
+            "reconciliation_reason": 1,
+        },
+    ).sort("reconciliation_required_at", 1).to_list(200)
+    return [
+        {
+            "payment_id": payment["_id"],
+            "user_id": payment.get("user_id"),
+            "provider": payment.get("provider"),
+            "tier": payment.get("tier"),
+            "amount": payment.get("amount"),
+            "currency": payment.get("currency"),
+            "environment": payment.get("environment"),
+            "checkout_id": payment.get("checkout_id"),
+            "processor_id": payment.get("processor_id"),
+            "created_at": payment.get("created_at"),
+            "reconciliation_attempts": payment.get("reconciliation_attempts", 0),
+            "reconciliation_required_at": payment.get("reconciliation_required_at"),
+            "reconciliation_reason": payment.get("reconciliation_reason"),
+        }
+        for payment in payments
+    ]
+
+
+@router.post("/payments/{payment_id}/reconcile")
+async def manually_reconcile_payment(payment_id: str, admin=Depends(_admin)):
+    db = get_db()
+    payment = await db.payments.find_one({"_id": payment_id})
+    if not payment:
+        raise HTTPException(404, "Payment not found")
+    if payment.get("status") not in ("pending", "reconciliation_required"):
+        raise HTTPException(409, "Only pending payments can be reconciled")
+
+    from routes import payments as payment_routes
+    if payment.get("provider") == "mpesa":
+        await payment_routes.confirm_mpesa(db, payment)
+    elif payment.get("provider") == "google-pay":
+        await payment_routes.reconcile_google_payment(db, payment)
+    else:
+        raise HTTPException(409, "Payment provider cannot be reconciled")
+
+    updated = await db.payments.find_one({"_id": payment_id})
+    return {"payment_id": payment_id, "status": updated.get("status")}
+
+
 # ── Users ──────────────────────────────────────────────────────────────────────
 
 @router.get("/users")

@@ -12,6 +12,7 @@ from mongomock_motor import AsyncMongoMockClient
 import auth
 import database
 from main import app
+from services import email_jobs
 from services import password_reset as recovery
 from services import reset_email
 
@@ -33,7 +34,7 @@ async def ctx(monkeypatch):
     monkeypatch.setattr(smtplib, 'SMTP', Mock(side_effect=AssertionError('SMTP is forbidden')))
     monkeypatch.setattr(smtplib, 'SMTP_SSL', Mock(side_effect=AssertionError('SMTP is forbidden')))
     sent = []
-    monkeypatch.setattr(recovery, 'send_reset_email', lambda config, email, token: sent.append((email, token)))
+    monkeypatch.setattr(email_jobs, 'send_reset_email', lambda config, email, token: sent.append((email, token)))
     user = {'_id': ObjectId(), 'name': 'Learner', 'email': 'learner@example.com',
             'password_hash': auth.hash_password('weak'), 'created_at': recovery.utcnow()}
     await db.users.insert_one(user)
@@ -45,6 +46,7 @@ async def issue(ctx, email=None):
     client, db, user, sent = ctx
     response = await client.post('/api/auth/forgot-password', json={'email': email or user['email']})
     assert response.status_code == 202, response.text
+    await email_jobs.process_email_jobs(db)
     return sent[-1][1] if sent else None
 
 
@@ -61,7 +63,14 @@ async def test_request_hash_only_expiry_account_unchanged_and_enumeration(ctx):
     assert {r.status_code for r in responses} == {202}
     assert all(r.json() == responses[0].json() for r in responses)
     assert all(r.headers['cache-control'] == 'no-store' for r in responses)
+    jobs = await db.email_jobs.find({'status': 'pending'}).to_list(None)
+    assert len(jobs) == 3
+    assert all(user['email'] not in repr(job) for job in jobs)
+    assert sent == []
+    await email_jobs.process_email_jobs(db)
     assert len(sent) == 1
+    assert await db.email_jobs.count_documents({'status': 'sent'}) == 1
+    assert await db.email_jobs.count_documents({'status': 'discarded'}) == 2
     assert await db.users.find_one({'_id': user['_id']}) == before
     records = await db.password_reset_tokens.find().to_list(None)
     assert len(records) == 1
@@ -170,12 +179,12 @@ async def test_subsequent_reset_new_generation_and_google_linked_login(ctx, monk
 async def test_background_work_runs_after_response_and_ignores_host(ctx, monkeypatch):
     client, db, user, sent = ctx
     body_sent = False
-    original = recovery.send_reset_email
+    original = email_jobs.send_reset_email
     def delivery(config, email, token):
         assert body_sent
         assert config.origin == 'https://vernaculearn.africa'
         original(config, email, token)
-    monkeypatch.setattr(recovery, 'send_reset_email', delivery)
+    monkeypatch.setattr(email_jobs, 'send_reset_email', delivery)
     async def observe(scope, receive, send):
         async def sending(message):
             nonlocal body_sent
@@ -186,6 +195,10 @@ async def test_background_work_runs_after_response_and_ignores_host(ctx, monkeyp
     async with AsyncClient(transport=ASGITransport(app=observe), base_url='https://attacker.example') as other:
         response = await other.post('/api/auth/forgot-password', json={'email': user['email']})
     assert response.status_code == 202
+    assert sent == []
+    job = await db.email_jobs.find_one({'status': 'pending'})
+    assert user['email'] not in repr(job)
+    await email_jobs.process_email_jobs(db)
     assert len(sent) == 1
 
 
@@ -232,18 +245,96 @@ async def test_ip_limits_cannot_be_bypassed_with_forwarded_header(ctx):
     assert (await client.post('/api/auth/forgot-password', json={'email': 'fresh@example.com'})).status_code == 429
 
 
-async def test_email_failure_is_generic_and_removes_token(ctx, monkeypatch, caplog):
+async def test_email_failure_is_generic_and_retried_without_plaintext_storage(ctx, monkeypatch, caplog):
     client, db, user, sent = ctx
     def fail(*args):
         raise RuntimeError('sensitive-provider-detail')
-    monkeypatch.setattr(recovery, 'send_reset_email', fail)
+    monkeypatch.setattr(email_jobs, 'send_reset_email', fail)
     existing = await client.post('/api/auth/forgot-password', json={'email': user['email']})
     missing = await client.post('/api/auth/forgot-password', json={'email': 'absent@example.com'})
     assert existing.status_code == missing.status_code == 202
     assert existing.json() == missing.json()
+    await email_jobs.process_email_jobs(db)
     assert 'sensitive-provider-detail' not in caplog.text
+    assert await db.password_reset_tokens.count_documents({}) == 1
+    job = await db.email_jobs.find_one({'kind': 'password_reset', 'status': 'pending'})
+    assert job['attempts'] == 1
+    assert user['email'] not in repr(job)
+    await db.email_jobs.update_one({'_id': job['_id']}, {
+        '$set': {'attempts': email_jobs.MAX_ATTEMPTS - 1,
+                 'next_attempt_at': recovery.utcnow() - timedelta(seconds=1)}})
+    await email_jobs.process_email_jobs(db)
     assert await db.password_reset_tokens.count_documents({}) == 0
+    assert await db.email_jobs.count_documents({'status': 'failed'}) == 1
     assert (await db.users.find_one({'_id': user['_id']}))['password_hash'] == user['password_hash']
+
+
+async def test_queue_retries_same_token_after_worker_failure(ctx, monkeypatch):
+    client, db, user, sent = ctx
+    calls = []
+
+    def delivery(config, email, token):
+        calls.append(token)
+        if len(calls) == 1:
+            raise RuntimeError('temporary provider failure')
+        sent.append((email, token))
+
+    monkeypatch.setattr(email_jobs, 'send_reset_email', delivery)
+    response = await client.post('/api/auth/forgot-password', json={'email': user['email']})
+    assert response.status_code == 202
+
+    await email_jobs.process_email_jobs(db)
+    job = await db.email_jobs.find_one({'status': 'pending'})
+    assert job['attempts'] == 1
+    await db.email_jobs.update_one({'_id': job['_id']}, {
+        '$set': {'next_attempt_at': recovery.utcnow() - timedelta(seconds=1)}})
+    await email_jobs.process_email_jobs(db)
+
+    completed = await db.email_jobs.find_one({'_id': job['_id']})
+    assert completed['status'] == 'sent'
+    assert calls[0] == calls[1] == sent[0][1]
+    assert 'payload' not in completed
+
+
+async def test_queue_replaces_expired_reset_token_before_retry(ctx, monkeypatch):
+    client, db, user, sent = ctx
+    calls = []
+
+    def delivery(config, email, token):
+        calls.append(token)
+        if len(calls) == 1:
+            raise RuntimeError('temporary provider failure')
+        sent.append((email, token))
+
+    monkeypatch.setattr(email_jobs, 'send_reset_email', delivery)
+    response = await client.post('/api/auth/forgot-password', json={'email': user['email']})
+    assert response.status_code == 202
+    await email_jobs.process_email_jobs(db)
+
+    job = await db.email_jobs.find_one({'status': 'pending'})
+    await db.password_reset_tokens.update_one(
+        {'_id': recovery.token_hash(calls[0])},
+        {'$set': {'expires_at': recovery.utcnow() - timedelta(seconds=1)}})
+    await db.email_jobs.update_one({'_id': job['_id']}, {
+        '$set': {'next_attempt_at': recovery.utcnow() - timedelta(seconds=1)}})
+    await email_jobs.process_email_jobs(db)
+
+    assert calls[1] != calls[0]
+    assert sent[0][1] == calls[1]
+    assert await db.password_reset_tokens.find_one({'_id': recovery.token_hash(calls[0])}) is None
+    assert await db.password_reset_tokens.find_one({'_id': recovery.token_hash(calls[1])}) is not None
+
+
+async def test_workers_atomically_claim_email_jobs(ctx):
+    client, db, user, sent = ctx
+    response = await client.post('/api/auth/forgot-password', json={'email': user['email']})
+    assert response.status_code == 202
+    await asyncio.gather(
+        email_jobs.process_email_jobs(db),
+        email_jobs.process_email_jobs(db),
+    )
+    assert len(sent) == 1
+    assert await db.email_jobs.count_documents({'status': 'sent'}) == 1
 
 
 @pytest.mark.parametrize('setting,value', [('SMTP_PASSWORD', ''), ('SMTP_SECURITY', 'none'),

@@ -82,6 +82,10 @@ _INDEXES = [
     ("languages", [("id", 1)], {}),
     # Progress (unique, matches the index created by seed.py)
     ("progress", [("user_id", 1), ("lesson_id", 1)], {"unique": True}),
+    # Provider reconciliation scans due pending payments and respects worker leases.
+    ("payments", [("provider", 1), ("status", 1), ("next_reconcile_at", 1), ("created_at", 1)], {}),
+    ("payments", [("status", 1), ("reconcile_lock_until", 1)], {}),
+    ("payments", [("status", 1), ("reconciliation_required_at", 1)], {}),
 ]
 
 
